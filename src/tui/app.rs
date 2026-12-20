@@ -1,0 +1,611 @@
+//! Состояние приложения и `update()` в стиле Elm: `handle_key` превращает клавишу
+//! в `Message`, `update` меняет состояние и обращается к vault, `view` только рисует.
+
+use std::{
+    process::ExitStatus,
+    time::{Duration, Instant},
+};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use secrecy::SecretString;
+
+use super::{
+    screens::{
+        confirm_delete::ConfirmDeleteState, connection_form::ConnectionFormState,
+        connection_list::ConnectionListState, create_profile::CreateProfileState,
+        profile_select::ProfileSelectState, unlock::UnlockState,
+    },
+    widgets::status_bar::{Status, StatusKind},
+};
+use crate::{
+    crypto::KdfParams,
+    model::{ConnectionMeta, ConnectionSecret},
+    ssh::{self, SshError},
+    storage::Db,
+    vault::{self, ConnectionEntry, Session, VaultError},
+};
+
+pub const AUTO_LOCK: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug)]
+pub enum Screen {
+    ProfileSelect(ProfileSelectState),
+    CreateProfile(CreateProfileState),
+    Unlock(UnlockState),
+    ConnectionList,
+    ConnectionForm(Box<ConnectionFormState>),
+    ConfirmDelete(ConfirmDeleteState),
+}
+
+pub enum Message {
+    Quit,
+    OpenProfile(String),
+    NewProfile,
+    BackToProfiles,
+    SubmitCreateProfile,
+    /// Тяжёлый шаг (Argon2): выполняется после перерисовки.
+    CreateProfile {
+        name: String,
+        password: SecretString,
+    },
+    SubmitUnlock,
+    /// Тяжёлый шаг (Argon2): выполняется после перерисовки.
+    Unlock(SecretString),
+    Lock,
+    Connect(String),
+    AddConnection,
+    EditConnection(String),
+    SubmitForm,
+    CancelForm,
+    AskDelete(String),
+    ConfirmDelete,
+    CancelDelete,
+}
+
+/// Что главный цикл должен сделать после `update`.
+pub enum Action {
+    /// Перерисовать экран (например, «Открываю…») и затем обработать сообщение.
+    Defer(Message),
+    /// Вернуть терминал и запустить ssh.
+    Connect(Box<ConnectRequest>),
+}
+
+pub struct ConnectRequest {
+    pub meta: ConnectionMeta,
+    pub secret: Option<ConnectionSecret>,
+}
+
+pub struct App {
+    pub db: Db,
+    pub session: Option<Session>,
+    pub screen: Screen,
+    pub connections: Vec<ConnectionEntry>,
+    pub list: ConnectionListState,
+    pub status: Option<Status>,
+    pub busy: bool,
+    pub should_quit: bool,
+    pub kdf: KdfParams,
+    pub auto_lock: Duration,
+    last_activity: Instant,
+}
+
+impl App {
+    pub fn new(db: Db) -> Result<Self, VaultError> {
+        let profiles = db.list_profile_names()?;
+        let screen = if profiles.is_empty() {
+            Screen::CreateProfile(CreateProfileState::default())
+        } else {
+            Screen::ProfileSelect(ProfileSelectState::new(profiles))
+        };
+        Ok(Self {
+            db,
+            session: None,
+            screen,
+            connections: Vec::new(),
+            list: ConnectionListState::default(),
+            status: None,
+            busy: false,
+            should_quit: false,
+            kdf: KdfParams::default(),
+            auto_lock: AUTO_LOCK,
+            last_activity: Instant::now(),
+        })
+    }
+
+    fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
+        self.status = Some(Status {
+            kind,
+            text: text.into(),
+        });
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.set_status(StatusKind::Info, text);
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.set_status(StatusKind::Warn, text);
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.set_status(StatusKind::Error, text);
+    }
+
+    pub fn touch(&mut self, now: Instant) {
+        self.last_activity = now;
+    }
+
+    /// Автоблокировка по бездействию.
+    pub fn tick(&mut self, now: Instant) {
+        if self.session.is_some() && now.duration_since(self.last_activity) >= self.auto_lock {
+            self.lock();
+            self.warn("хранилище заблокировано из-за бездействия");
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Message> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Message::Quit);
+        }
+        if self.busy {
+            return None;
+        }
+        self.status = None;
+        match &mut self.screen {
+            Screen::ProfileSelect(s) => s.handle_key(key),
+            Screen::CreateProfile(s) => s.handle_key(key),
+            Screen::Unlock(s) => s.handle_key(key),
+            Screen::ConnectionList => self.list.handle_key(key, &self.connections),
+            Screen::ConnectionForm(s) => s.handle_key(key),
+            Screen::ConfirmDelete(s) => s.handle_key(key),
+        }
+    }
+
+    pub fn update(&mut self, msg: Message) -> Option<Action> {
+        match msg {
+            Message::Quit => self.should_quit = true,
+            Message::OpenProfile(name) => self.screen = Screen::Unlock(UnlockState::new(name)),
+            Message::NewProfile => {
+                self.screen = Screen::CreateProfile(CreateProfileState::default());
+            }
+            Message::BackToProfiles => {
+                self.session = None;
+                self.connections.clear();
+                self.goto_profiles();
+            }
+            Message::SubmitCreateProfile => {
+                let Screen::CreateProfile(form) = &mut self.screen else {
+                    return None;
+                };
+                match form.take() {
+                    Ok(new) => {
+                        self.busy = true;
+                        return Some(Action::Defer(Message::CreateProfile {
+                            name: new.name,
+                            password: new.password,
+                        }));
+                    }
+                    Err(e) => self.error(e),
+                }
+            }
+            Message::CreateProfile { name, password } => {
+                self.busy = false;
+                match vault::create_profile(&self.db, &name, &password, &self.kdf) {
+                    Ok(session) => {
+                        self.open_session(session);
+                        self.info(format!("профиль «{name}» создан"));
+                    }
+                    Err(e) => self.error(e.to_string()),
+                }
+            }
+            Message::SubmitUnlock => {
+                let Screen::Unlock(state) = &mut self.screen else {
+                    return None;
+                };
+                match state.take_password() {
+                    Some(password) => {
+                        self.busy = true;
+                        return Some(Action::Defer(Message::Unlock(password)));
+                    }
+                    None => self.error("введите мастер-пароль"),
+                }
+            }
+            Message::Unlock(password) => {
+                self.busy = false;
+                let Screen::Unlock(state) = &self.screen else {
+                    return None;
+                };
+                match vault::unlock(&self.db, &state.profile, &password) {
+                    Ok(session) => self.open_session(session),
+                    Err(e) => self.error(e.to_string()),
+                }
+            }
+            Message::Lock => {
+                self.lock();
+                self.info("хранилище заблокировано");
+            }
+            Message::Connect(id) => return self.connect(&id),
+            Message::AddConnection => {
+                self.screen = Screen::ConnectionForm(Box::new(ConnectionFormState::new()));
+            }
+            Message::EditConnection(id) => self.edit(id),
+            Message::SubmitForm => self.save_form(),
+            Message::CancelForm | Message::CancelDelete => self.screen = Screen::ConnectionList,
+            Message::AskDelete(id) => {
+                if let Some(entry) = self.find(&id) {
+                    let name = entry.meta.name.clone();
+                    self.screen = Screen::ConfirmDelete(ConfirmDeleteState { id, name });
+                }
+            }
+            Message::ConfirmDelete => self.delete(),
+        }
+        None
+    }
+
+    /// Вызывается главным циклом после возврата из ssh.
+    pub fn after_connect(&mut self, result: Result<ExitStatus, SshError>, now: Instant) {
+        self.touch(now);
+        match result {
+            Ok(status) if status.success() => self.info("сеанс ssh завершён"),
+            Ok(status) => match status.code() {
+                Some(code) => self.warn(format!("ssh завершился с кодом {code}")),
+                None => self.warn("ssh прерван сигналом"),
+            },
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    fn goto_profiles(&mut self) {
+        match self.db.list_profile_names() {
+            Ok(profiles) => {
+                self.screen = Screen::ProfileSelect(ProfileSelectState::new(profiles));
+            }
+            Err(e) => {
+                self.screen = Screen::ProfileSelect(ProfileSelectState::default());
+                self.error(e.to_string());
+            }
+        }
+    }
+
+    fn open_session(&mut self, session: Session) {
+        self.session = Some(session);
+        self.list = ConnectionListState::default();
+        self.screen = Screen::ConnectionList;
+        self.reload();
+    }
+
+    fn lock(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let profile = session.profile_name().to_owned();
+        drop(session);
+        self.connections.clear();
+        self.list = ConnectionListState::default();
+        self.busy = false;
+        self.screen = Screen::Unlock(UnlockState::new(profile));
+    }
+
+    fn reload(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        match session.list_connections(&self.db) {
+            Ok(list) => self.connections = list,
+            Err(e) => self.error(format!("не удалось прочитать подключения: {e}")),
+        }
+        self.list.clamp(&self.connections);
+    }
+
+    fn find(&self, id: &str) -> Option<&ConnectionEntry> {
+        self.connections.iter().find(|e| e.id == id)
+    }
+
+    fn load_secret(&mut self, id: &str) -> Result<Option<ConnectionSecret>, ()> {
+        let Some(session) = &self.session else {
+            return Err(());
+        };
+        session.load_secret(&self.db, id).map_err(|e| {
+            self.error(format!("не удалось прочитать секрет: {e}"));
+        })
+    }
+
+    fn connect(&mut self, id: &str) -> Option<Action> {
+        let meta = self.find(id)?.meta.clone();
+        if let Err(e) = ssh::validate(&meta) {
+            self.error(e.to_string());
+            return None;
+        }
+        let secret = self.load_secret(id).ok()?;
+        Some(Action::Connect(Box::new(ConnectRequest { meta, secret })))
+    }
+
+    fn edit(&mut self, id: String) {
+        let Some(meta) = self.find(&id).map(|e| e.meta.clone()) else {
+            return;
+        };
+        let Ok(secret) = self.load_secret(&id) else {
+            return;
+        };
+        self.screen = Screen::ConnectionForm(Box::new(ConnectionFormState::edit(
+            id,
+            &meta,
+            secret.as_ref(),
+        )));
+    }
+
+    fn save_form(&mut self) {
+        let Screen::ConnectionForm(form) = &mut self.screen else {
+            return;
+        };
+        let (meta, secret) = match form.take() {
+            Ok(v) => v,
+            Err(e) => return self.error(e),
+        };
+        if let Err(e) = ssh::validate(&meta) {
+            return self.error(e.to_string());
+        }
+        let id = form.id.clone().unwrap_or_else(vault::new_connection_id);
+        let Some(session) = &self.session else {
+            return;
+        };
+        if let Err(e) = session.save_connection(&self.db, &id, &meta, secret.as_ref()) {
+            return self.error(e.to_string());
+        }
+        drop(secret);
+        self.screen = Screen::ConnectionList;
+        self.reload();
+        self.list.select_id(&self.connections, &id);
+        self.info(format!("подключение «{}» сохранено", meta.name));
+    }
+
+    fn delete(&mut self) {
+        let Screen::ConfirmDelete(state) = &self.screen else {
+            return;
+        };
+        let (id, name) = (state.id.clone(), state.name.clone());
+        self.screen = Screen::ConnectionList;
+        let Some(session) = &self.session else {
+            return;
+        };
+        match session.delete_connection(&self.db, &id) {
+            Ok(()) => {
+                self.reload();
+                self.info(format!("подключение «{name}» удалено"));
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{crypto::TEST_KDF, model::AuthKind};
+
+    fn app() -> App {
+        let mut app = App::new(Db::open_in_memory().unwrap()).unwrap();
+        app.kdf = TEST_KDF;
+        app
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Нажимает клавишу и прогоняет все получившиеся сообщения, как главный цикл.
+    fn press(app: &mut App, code: KeyCode) -> Option<ConnectRequest> {
+        let msg = app.handle_key(key(code))?;
+        let mut action = app.update(msg);
+        while let Some(a) = action {
+            action = match a {
+                Action::Defer(m) => app.update(m),
+                Action::Connect(req) => return Some(*req),
+            };
+        }
+        None
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    fn clear_field(app: &mut App) {
+        for _ in 0..64 {
+            press(app, KeyCode::Backspace);
+        }
+    }
+
+    fn create_profile(app: &mut App, name: &str, password: &str) {
+        assert!(matches!(app.screen, Screen::CreateProfile(_)));
+        type_str(app, name);
+        press(app, KeyCode::Tab);
+        type_str(app, password);
+        press(app, KeyCode::Tab);
+        type_str(app, password);
+        press(app, KeyCode::Enter);
+    }
+
+    fn add_connection(app: &mut App, name: &str, host: &str, password: &str) {
+        press(app, KeyCode::Char('a'));
+        type_str(app, name);
+        press(app, KeyCode::Tab);
+        type_str(app, host);
+        press(app, KeyCode::Tab); // порт
+        press(app, KeyCode::Tab); // пользователь
+        clear_field(app);
+        type_str(app, "root");
+        press(app, KeyCode::Tab); // тип входа: ssh-agent → пароль
+        press(app, KeyCode::Right);
+        press(app, KeyCode::Tab);
+        type_str(app, password);
+        press(app, KeyCode::Tab); // теги
+        type_str(app, "prod, db");
+        press(app, KeyCode::Enter);
+    }
+
+    fn unlocked() -> App {
+        let mut app = app();
+        create_profile(&mut app, "work", "pw");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        app
+    }
+
+    #[test]
+    fn first_run_creates_profile() {
+        let app = unlocked();
+        assert!(app.session.is_some());
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Info));
+    }
+
+    #[test]
+    fn create_profile_rejects_mismatch() {
+        let mut app = app();
+        type_str(&mut app, "work");
+        press(&mut app, KeyCode::Tab);
+        type_str(&mut app, "a");
+        press(&mut app, KeyCode::Tab);
+        type_str(&mut app, "b");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::CreateProfile(_)));
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
+        assert!(app.session.is_none());
+    }
+
+    #[test]
+    fn add_edit_delete_connection() {
+        let mut app = unlocked();
+        add_connection(&mut app, "db", "db.example.com", "s3cr3t");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections.len(), 1);
+        let entry = app.connections[0].clone();
+        assert_eq!(entry.meta.host, "db.example.com");
+        assert_eq!(entry.meta.username, "root");
+        assert_eq!(entry.meta.auth, AuthKind::Password);
+        assert_eq!(entry.meta.tags, ["prod", "db"]);
+
+        // Редактирование сохраняет секрет, если поле пароля не трогали.
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+        type_str(&mut app, "-main");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.connections[0].meta.name, "db-main");
+        let secret = app.load_secret(&entry.id).unwrap().unwrap();
+        assert_eq!(secret.password.as_deref(), Some("s3cr3t"));
+
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.connections.len(), 1);
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.connections.is_empty());
+    }
+
+    #[test]
+    fn form_rejects_invalid_host() {
+        let mut app = unlocked();
+        add_connection(&mut app, "evil", "-oProxyCommand=x", "pw");
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert!(app.connections.is_empty());
+    }
+
+    #[test]
+    fn connect_returns_request_with_secret() {
+        let mut app = unlocked();
+        add_connection(&mut app, "db", "db.example.com", "s3cr3t");
+        let req = press(&mut app, KeyCode::Enter).unwrap();
+        assert_eq!(req.meta.host, "db.example.com");
+        assert_eq!(
+            req.secret.as_ref().and_then(|s| s.password.as_deref()),
+            Some("s3cr3t")
+        );
+    }
+
+    #[test]
+    fn search_filters_list() {
+        let mut app = unlocked();
+        add_connection(&mut app, "alpha", "a.example.com", "x");
+        add_connection(&mut app, "beta", "b.example.com", "x");
+        press(&mut app, KeyCode::Char('/'));
+        type_str(&mut app, "bet");
+        press(&mut app, KeyCode::Enter);
+        let visible = app.list.visible(&app.connections);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].meta.name, "beta");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.list.visible(&app.connections).len(), 2);
+    }
+
+    #[test]
+    fn lock_and_unlock() {
+        let mut app = unlocked();
+        add_connection(&mut app, "db", "db.example.com", "x");
+        press(&mut app, KeyCode::Char('L'));
+        assert!(app.session.is_none());
+        assert!(app.connections.is_empty());
+        assert!(matches!(&app.screen, Screen::Unlock(s) if s.profile == "work"));
+
+        type_str(&mut app, "wrong");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.session.is_none());
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
+
+        type_str(&mut app, "pw");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.session.is_some());
+        assert_eq!(app.connections.len(), 1);
+    }
+
+    #[test]
+    fn profile_select_flow() {
+        let db = Db::open_in_memory().unwrap();
+        vault::create_profile(&db, "home", &SecretString::from("pw"), &TEST_KDF).unwrap();
+        vault::create_profile(&db, "work", &SecretString::from("pw2"), &TEST_KDF).unwrap();
+        let mut app = App::new(db).unwrap();
+        assert!(matches!(&app.screen, Screen::ProfileSelect(s) if s.profiles == ["home", "work"]));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.screen, Screen::Unlock(s) if s.profile == "work"));
+        type_str(&mut app, "pw2");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.session.as_ref().map(Session::profile_name),
+            Some("work")
+        );
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn auto_lock_after_idle() {
+        let mut app = unlocked();
+        let start = Instant::now();
+        app.touch(start);
+        app.tick(start + AUTO_LOCK - Duration::from_secs(1));
+        assert!(app.session.is_some());
+        app.tick(start + AUTO_LOCK);
+        assert!(app.session.is_none());
+        assert!(matches!(app.screen, Screen::Unlock(_)));
+    }
+
+    #[test]
+    fn unlock_defers_heavy_work() {
+        let db = Db::open_in_memory().unwrap();
+        vault::create_profile(&db, "work", &SecretString::from("pw"), &TEST_KDF).unwrap();
+        let mut app = App::new(db).unwrap();
+        press(&mut app, KeyCode::Enter);
+        type_str(&mut app, "pw");
+        let msg = app.handle_key(key(KeyCode::Enter)).unwrap();
+        let action = app.update(msg);
+        assert!(matches!(action, Some(Action::Defer(Message::Unlock(_)))));
+        assert!(app.busy);
+        // Пока идёт Argon2, клавиши игнорируются.
+        assert!(app.handle_key(key(KeyCode::Char('x'))).is_none());
+    }
+}

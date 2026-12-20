@@ -1,26 +1,16 @@
-
-include .env
-export
-
-
-.PHONY: run migrate migration downgrade fmt
-
+.PHONY: run build test lint fmt
 
 run:
 	cargo run -q
 
+build:
+	cargo build
 
-migrate:
-	diesel migration run
+test:
+	cargo test
 
-
-# make migration m=some-name
-migration:
-	diesel migration generate $(m)
-
-downgrade:
-	diesel migration revert
-
+lint:
+	cargo clippy --all-targets -- -D warnings
 
 fmt:
 	cargo fmt
