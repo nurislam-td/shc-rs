@@ -166,7 +166,7 @@ fn hints(app: &App) -> &'static [(&'static str, &'static str)] {
             ("w", "сохранить"),
             ("q/Esc", "выход"),
         ],
-        Screen::ConfirmDelete(_) => &[("y", "удалить"), ("n", "отмена")],
+        Screen::ConfirmDelete(_) => &[("Enter", "удалить"), ("q/Esc", "отмена")],
     }
 }
 

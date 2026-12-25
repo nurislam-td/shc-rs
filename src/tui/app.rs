@@ -570,9 +570,18 @@ mod tests {
 
         type_str(&mut app, "dd");
         assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
-        press(&mut app, KeyCode::Char('n'));
+        for cancel in [KeyCode::Char('q'), KeyCode::Esc] {
+            press(&mut app, cancel);
+            assert!(matches!(app.screen, Screen::ConnectionList));
+            assert_eq!(app.connections.len(), 1);
+            type_str(&mut app, "dd");
+            assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
+        }
+        // Лишнее `d` не должно подтверждать удаление.
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
         assert_eq!(app.connections.len(), 1);
-        type_str(&mut app, "ddy");
+        press(&mut app, KeyCode::Enter);
         assert!(app.connections.is_empty());
     }
 

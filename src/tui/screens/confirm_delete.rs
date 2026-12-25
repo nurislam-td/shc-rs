@@ -19,8 +19,8 @@ pub struct ConfirmDeleteState {
 impl ConfirmDeleteState {
     pub fn handle_key(&self, key: KeyEvent) -> Option<Message> {
         match key.code {
-            KeyCode::Char('y' | 'Y') => Some(Message::ConfirmDelete),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(Message::CancelDelete),
+            KeyCode::Enter => Some(Message::ConfirmDelete),
+            KeyCode::Char('q') | KeyCode::Esc => Some(Message::CancelDelete),
             _ => None,
         }
     }
@@ -35,7 +35,7 @@ impl ConfirmDeleteState {
                 "?".into(),
             ]),
             Line::default(),
-            Line::from("y — удалить   n — отмена".dark_gray()),
+            Line::from("Enter — удалить   q/Esc — отмена".dark_gray()),
         ];
         let paragraph = Paragraph::new(text)
             .centered()

@@ -252,7 +252,7 @@ migrations/
   - [x] **Unlock**: поле пароля с маской `•`; перед Argon2 отрисовать «Открываю…».
   - [x] **ConnectionList**: таблица name / user@host:port / теги; `/` — поиск; `Enter` — подключиться; `a` / `e` / `d`; `L` — заблокировать.
   - [x] **ConnectionForm**: поля меты, выбор `AuthKind`, пароль или путь к ключу; `Tab` / `Shift+Tab`, `Enter` — сохранить, `Esc` — отмена.
-  - [x] **ConfirmDelete**: `y` / `n`.
+  - [x] **ConfirmDelete**: `Enter` — удалить, `q` / `Esc` — отмена.
 - [x] Статус-строка с подсказками клавиш и сообщениями об ошибках.
 - [x] Подключение: `ratatui::restore()` → `ssh::connect` → drop секрета → `ratatui::init()`. На Windows режимы консоли сохраняются до `ssh` и восстанавливаются после.
 - [x] Автоблокировка по таймауту бездействия (например, 10 минут): `session = None` → экран Unlock.
