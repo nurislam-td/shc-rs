@@ -254,7 +254,7 @@ migrations/
   - [x] **ConnectionForm**: поля меты, выбор `AuthKind`, пароль или путь к ключу; `Tab` / `Shift+Tab`, `Enter` — сохранить, `Esc` — отмена.
   - [x] **ConfirmDelete**: `y` / `n`.
 - [x] Статус-строка с подсказками клавиш и сообщениями об ошибках.
-- [x] Подключение: `ratatui::restore()` → `ssh::connect` → drop секрета → `ratatui::init()` + `clear()`.
+- [x] Подключение: `ratatui::restore()` → `ssh::connect` → drop секрета → `ratatui::init()`. На Windows режимы консоли сохраняются до `ssh` и восстанавливаются после.
 - [x] Автоблокировка по таймауту бездействия (например, 10 минут): `session = None` → экран Unlock.
 - [x] Содержимое полей пароля после отправки забирать через `std::mem::take` в `SecretString`.
 

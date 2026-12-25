@@ -102,6 +102,9 @@ pub fn build_command(meta: &ConnectionMeta, secret: Option<&str>, askpass_exe: &
         cmd.arg("-i").arg(path);
     }
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    // При обрыве связи ssh завершится сам примерно через 45 секунд, а не зависнет.
+    cmd.arg("-o").arg("ServerAliveInterval=15");
+    cmd.arg("-o").arg("ServerAliveCountMax=3");
     if let Some(secret) = secret {
         cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
         cmd.env("SSH_ASKPASS", askpass_exe)
@@ -195,6 +198,10 @@ mod tests {
                 "alice",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 "example.com"
             ]

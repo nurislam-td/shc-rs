@@ -1,6 +1,8 @@
 //! Главный цикл TUI.
 
 mod app;
+#[cfg(windows)]
+mod console;
 mod screens;
 mod widgets;
 
@@ -75,11 +77,16 @@ fn connect(terminal: &mut DefaultTerminal, app: &mut App, request: ConnectReques
     ratatui::restore();
     let m = &request.meta;
     println!("shc → {} ({}@{}:{})", m.name, m.username, m.host, m.port);
+    #[cfg(windows)]
+    let console_modes = console::Modes::save();
     let result = ssh::connect(&request.meta, request.secret.as_ref());
+    #[cfg(windows)]
+    console_modes.restore();
     // Секрет затирается здесь, до возврата в TUI.
     drop(request);
+    // Новый `Terminal` перерисует экран целиком. `clear()` здесь не нужен: он ждёт от терминала
+    // позицию курсора и возвращает ошибку, если ответа нет.
     *terminal = ratatui::init();
-    terminal.clear()?;
     app.after_connect(result, Instant::now());
     Ok(())
 }
