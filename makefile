@@ -1,10 +1,13 @@
-.PHONY: run build test lint fmt
+.PHONY: run build install test lint fmt
 
 run:
 	cargo run -q
 
 build:
 	cargo build
+
+install:
+	cargo install --path . --locked
 
 test:
 	cargo test
