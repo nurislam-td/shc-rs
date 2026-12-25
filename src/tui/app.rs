@@ -8,13 +8,15 @@ use std::{
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use secrecy::SecretString;
+use tui_input::Input;
 
 use super::{
     screens::{
         confirm_delete::ConfirmDeleteState, connection_form::ConnectionFormState,
-        connection_list::ConnectionListState, create_profile::CreateProfileState,
+        connection_list::ConnectionListState, create_profile::CreateProfileState, feed,
         profile_select::ProfileSelectState, unlock::UnlockState,
     },
+    vim::Mode,
     widgets::status_bar::{Status, StatusKind},
 };
 use crate::{
@@ -55,7 +57,10 @@ pub enum Message {
     Connect(String),
     AddConnection,
     EditConnection(String),
+    /// Сохранить и закрыть форму.
     SubmitForm,
+    /// Сохранить и остаться в форме.
+    SaveForm,
     CancelForm,
     AskDelete(String),
     ConfirmDelete,
@@ -82,6 +87,8 @@ pub struct App {
     pub connections: Vec<ConnectionEntry>,
     pub list: ConnectionListState,
     pub status: Option<Status>,
+    /// Открытая командная строка `:`.
+    pub command: Option<Input>,
     pub busy: bool,
     pub should_quit: bool,
     pub kdf: KdfParams,
@@ -104,6 +111,7 @@ impl App {
             connections: Vec::new(),
             list: ConnectionListState::default(),
             status: None,
+            command: None,
             busy: false,
             should_quit: false,
             kdf: KdfParams::default(),
@@ -151,6 +159,13 @@ impl App {
             return None;
         }
         self.status = None;
+        if self.command.is_some() {
+            return self.handle_command_key(key);
+        }
+        if key.code == KeyCode::Char(':') && self.accepts_command() {
+            self.command = Some(Input::default());
+            return None;
+        }
         match &mut self.screen {
             Screen::ProfileSelect(s) => s.handle_key(key),
             Screen::CreateProfile(s) => s.handle_key(key),
@@ -158,6 +173,60 @@ impl App {
             Screen::ConnectionList => self.list.handle_key(key, &self.connections),
             Screen::ConnectionForm(s) => s.handle_key(key),
             Screen::ConfirmDelete(s) => s.handle_key(key),
+        }
+    }
+
+    /// `:` открывает командную строку только там, где клавиши не идут в поле ввода.
+    fn accepts_command(&self) -> bool {
+        match &self.screen {
+            Screen::ProfileSelect(_) => true,
+            Screen::ConnectionList => !self.list.searching,
+            Screen::ConnectionForm(s) => {
+                s.mode == Mode::Normal && s.pending.is_none() && !s.confirm_exit
+            }
+            Screen::CreateProfile(_) | Screen::Unlock(_) | Screen::ConfirmDelete(_) => false,
+        }
+    }
+
+    fn handle_command_key(&mut self, key: KeyEvent) -> Option<Message> {
+        let input = self.command.as_mut()?;
+        match key.code {
+            KeyCode::Enter => {
+                let command = self.command.take()?;
+                self.run_command(command.value().trim())
+            }
+            KeyCode::Esc => {
+                self.command = None;
+                None
+            }
+            KeyCode::Backspace if input.value().is_empty() => {
+                self.command = None;
+                None
+            }
+            _ => {
+                feed(input, key);
+                None
+            }
+        }
+    }
+
+    fn run_command(&mut self, command: &str) -> Option<Message> {
+        if command == "q"
+            && let Screen::ConnectionForm(form) = &mut self.screen
+        {
+            return form.request_exit();
+        }
+        let in_form = matches!(self.screen, Screen::ConnectionForm(_));
+        match command {
+            "" => None,
+            "w" if in_form => Some(Message::SaveForm),
+            "wq" | "x" if in_form => Some(Message::SubmitForm),
+            "q!" if in_form => Some(Message::CancelForm),
+            "q" | "q!" | "wq" | "x" | "qa" | "qa!" => Some(Message::Quit),
+            _ => {
+                self.error(format!("неизвестная команда: {command}"));
+                None
+            }
         }
     }
 
@@ -229,7 +298,8 @@ impl App {
                 self.screen = Screen::ConnectionForm(Box::new(ConnectionFormState::new()));
             }
             Message::EditConnection(id) => self.edit(id),
-            Message::SubmitForm => self.save_form(),
+            Message::SubmitForm => self.save_form(true),
+            Message::SaveForm => self.save_form(false),
             Message::CancelForm | Message::CancelDelete => self.screen = Screen::ConnectionList,
             Message::AskDelete(id) => {
                 if let Some(entry) = self.find(&id) {
@@ -247,6 +317,7 @@ impl App {
         self.touch(now);
         match result {
             Ok(status) if status.success() => self.info("сеанс ssh завершён"),
+            Ok(status) if ssh::is_interrupted(status) => self.info("подключение отменено"),
             Ok(status) => match status.code() {
                 Some(code) => self.warn(format!("ssh завершился с кодом {code}")),
                 None => self.warn("ssh прерван сигналом"),
@@ -282,6 +353,7 @@ impl App {
         drop(session);
         self.connections.clear();
         self.list = ConnectionListState::default();
+        self.command = None;
         self.busy = false;
         self.screen = Screen::Unlock(UnlockState::new(profile));
     }
@@ -334,17 +406,14 @@ impl App {
         )));
     }
 
-    fn save_form(&mut self) {
+    fn save_form(&mut self, close: bool) {
         let Screen::ConnectionForm(form) = &mut self.screen else {
             return;
         };
-        let (meta, secret) = match form.take() {
+        let (meta, secret) = match form.take(!close) {
             Ok(v) => v,
             Err(e) => return self.error(e),
         };
-        if let Err(e) = ssh::validate(&meta) {
-            return self.error(e.to_string());
-        }
         let id = form.id.clone().unwrap_or_else(vault::new_connection_id);
         let Some(session) = &self.session else {
             return;
@@ -353,7 +422,11 @@ impl App {
             return self.error(e.to_string());
         }
         drop(secret);
-        self.screen = Screen::ConnectionList;
+        if close {
+            self.screen = Screen::ConnectionList;
+        } else {
+            form.mark_saved(id.clone());
+        }
         self.reload();
         self.list.select_id(&self.connections, &id);
         self.info(format!("подключение «{}» сохранено", meta.name));
@@ -487,20 +560,19 @@ mod tests {
         assert_eq!(entry.meta.tags, ["prod", "db"]);
 
         // Редактирование сохраняет секрет, если поле пароля не трогали.
-        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('i'));
         assert!(matches!(app.screen, Screen::ConnectionForm(_)));
-        type_str(&mut app, "-main");
+        type_str(&mut app, "A-main");
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.connections[0].meta.name, "db-main");
         let secret = app.load_secret(&entry.id).unwrap().unwrap();
         assert_eq!(secret.password.as_deref(), Some("s3cr3t"));
 
-        press(&mut app, KeyCode::Char('d'));
+        type_str(&mut app, "dd");
         assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
         press(&mut app, KeyCode::Char('n'));
         assert_eq!(app.connections.len(), 1);
-        press(&mut app, KeyCode::Char('d'));
-        press(&mut app, KeyCode::Char('y'));
+        type_str(&mut app, "ddy");
         assert!(app.connections.is_empty());
     }
 
@@ -511,8 +583,142 @@ mod tests {
         assert!(matches!(app.screen, Screen::ConnectionForm(_)));
         assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
         press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+        // Сохранение из вопроса о выходе с ошибкой возвращает в форму.
+        type_str(&mut app, "qw");
+        assert!(matches!(
+            &app.screen,
+            Screen::ConnectionForm(s) if !s.confirm_exit && s.password.value() == "pw"
+        ));
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
+        type_str(&mut app, "qq");
         assert!(matches!(app.screen, Screen::ConnectionList));
         assert!(app.connections.is_empty());
+    }
+
+    #[test]
+    fn form_exit_and_save_keys() {
+        fn confirming(app: &App) -> bool {
+            matches!(&app.screen, Screen::ConnectionForm(s) if s.confirm_exit)
+        }
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let mut app = unlocked();
+        add_connection(&mut app, "db", "db.example.com", "s3cr3t");
+
+        // Без изменений Esc и q закрывают форму сразу.
+        for code in [KeyCode::Esc, KeyCode::Char('q')] {
+            press(&mut app, KeyCode::Char('i'));
+            press(&mut app, code);
+            assert!(matches!(app.screen, Screen::ConnectionList));
+        }
+
+        // Esc сбрасывает незавершённую команду, а не закрывает форму.
+        type_str(&mut app, "id");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+
+        // С изменениями — вопрос; Esc в нём возвращает к редактированию.
+        type_str(&mut app, "x");
+        press(&mut app, KeyCode::Esc);
+        assert!(confirming(&app));
+        type_str(&mut app, ":");
+        assert!(app.command.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)) && !confirming(&app));
+        type_str(&mut app, "qq");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections[0].meta.name, "db");
+
+        type_str(&mut app, "iA1");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "qw");
+        assert_eq!(app.connections[0].meta.name, "db1");
+
+        // `w` сохраняет, `dw` остаётся оператором.
+        type_str(&mut app, "i0dwinew");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+        type_str(&mut app, "w");
+        assert!(matches!(app.screen, Screen::ConnectionForm(_)));
+        assert_eq!(app.connections[0].meta.name, "new");
+        // После `w` несохранённых изменений нет: `q` закрывает форму без вопроса.
+        type_str(&mut app, "q");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+
+        // Ctrl+S работает и в INSERT.
+        type_str(&mut app, "iA2");
+        let msg = app.handle_key(ctrl_s).unwrap();
+        app.update(msg);
+        assert!(matches!(&app.screen, Screen::ConnectionForm(s) if s.mode == Mode::Insert));
+        assert_eq!(app.connections[0].meta.name, "new2");
+        // Повторное сохранение не теряет пароль.
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "wq");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        let id = app.connections[0].id.clone();
+        let secret = app.load_secret(&id).unwrap().unwrap();
+        assert_eq!(secret.password.as_deref(), Some("s3cr3t"));
+
+        // Новое подключение при повторном сохранении не дублируется.
+        type_str(&mut app, "afresh");
+        press(&mut app, KeyCode::Tab);
+        type_str(&mut app, "h.example.com");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "wxwq");
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections.len(), 2);
+    }
+
+    #[test]
+    fn form_vim_modes_and_commands() {
+        let mut app = unlocked();
+        // `a` открывает форму сразу в INSERT.
+        type_str(&mut app, "adb old");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "bcwnew");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "jihost:1");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "hD:wq");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections[0].meta.name, "db new");
+        assert_eq!(app.connections[0].meta.host, "host");
+
+        // `:q!` закрывает форму без сохранения, а в списке выходит из программы.
+        type_str(&mut app, "iddix:q");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, ":q");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.screen, Screen::ConnectionForm(s) if s.confirm_exit));
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, ":q!");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections[0].meta.name, "db new");
+        type_str(&mut app, ":nope");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.status.as_ref().map(|s| s.kind), Some(StatusKind::Error));
+        type_str(&mut app, ":q");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn list_vim_motions() {
+        let mut app = unlocked();
+        for name in ["a", "b", "c"] {
+            add_connection(&mut app, name, "h.example.com", "x");
+        }
+        type_str(&mut app, "gg");
+        assert_eq!(app.list.selected, 0);
+        type_str(&mut app, "G");
+        assert_eq!(app.list.selected, 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.list.selected, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(app.list.selected, 2);
+        assert!(matches!(app.screen, Screen::ConnectionList));
     }
 
     #[test]

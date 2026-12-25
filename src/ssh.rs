@@ -127,6 +127,22 @@ pub fn connect(
     Ok(cmd.status()?)
 }
 
+/// `ssh` завершён через Ctrl+C. После входа Ctrl+C уходит на сервер, поэтому это
+/// отмена ещё не установленного подключения.
+pub fn is_interrupted(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGINT: i32 = 2;
+        status.signal() == Some(SIGINT)
+    }
+    #[cfg(windows)]
+    {
+        const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+        status.code() == Some(STATUS_CONTROL_C_EXIT as i32)
+    }
+}
+
 /// Разбирает вывод `ssh -V`, например `OpenSSH_9.6p1, OpenSSL 3.0` или
 /// `OpenSSH_for_Windows_8.6p1, LibreSSL 3.4.3`.
 pub fn parse_ssh_version(output: &str) -> Option<(u32, u32)> {
@@ -274,6 +290,16 @@ mod tests {
         assert!(!is_secret_prompt(
             "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_interrupt() {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(is_interrupted(ExitStatus::from_raw(2)));
+        assert!(!is_interrupted(ExitStatus::from_raw(15)));
+        // Обычный выход с кодом 2.
+        assert!(!is_interrupted(ExitStatus::from_raw(2 << 8)));
     }
 
     #[test]

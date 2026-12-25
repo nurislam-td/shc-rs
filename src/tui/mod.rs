@@ -4,38 +4,71 @@ mod app;
 #[cfg(windows)]
 mod console;
 mod screens;
+mod vim;
 mod widgets;
 
-use std::time::{Duration, Instant};
+use std::{
+    io::stdout,
+    time::{Duration, Instant},
+};
 
 use color_eyre::eyre::Result;
 use ratatui::{
     DefaultTerminal, Frame,
-    crossterm::event::{self, Event, KeyEventKind},
+    crossterm::{
+        cursor::SetCursorStyle,
+        event::{self, Event, KeyEventKind},
+        execute,
+    },
     layout::{Constraint, Layout},
     style::{Color, Style, Stylize},
     text::{Line, Span},
     widgets::Paragraph,
 };
 
-use self::app::{Action, App, ConnectRequest, Screen};
+use self::{
+    app::{Action, App, ConnectRequest, Screen},
+    vim::Mode,
+    widgets::password_input::render_input,
+};
 use crate::{ssh, storage::Db};
 
 const POLL: Duration = Duration::from_millis(250);
 
 pub fn run(db: Db, ssh_warning: Option<String>) -> Result<()> {
+    // Ctrl+C во время подключения получают и ssh, и shc: ssh должен завершиться, а shc — вернуться
+    // к списку. В самом TUI Ctrl+C приходит как обычная клавиша. `SIG_IGN` не подходит: его
+    // унаследовал бы ssh.
+    ctrlc::set_handler(|| {})?;
     let mut app = App::new(db)?;
     if let Some(warning) = ssh_warning {
         app.warn(warning);
     }
     let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app);
-    ratatui::restore();
+    restore_terminal();
     result
+}
+
+/// Возвращает терминал и форму курсора, заданную пользователем.
+fn restore_terminal() {
+    let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape);
+    ratatui::restore();
+}
+
+/// Тонкая каретка при вводе текста, блок в режиме NORMAL.
+fn cursor_style(app: &App) -> SetCursorStyle {
+    match &app.screen {
+        Screen::ConnectionForm(s) if s.mode == Mode::Normal && app.command.is_none() => {
+            SetCursorStyle::SteadyBlock
+        }
+        _ => SetCursorStyle::SteadyBar,
+    }
 }
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
     while !app.should_quit {
+        execute!(stdout(), cursor_style(app))?;
         terminal.draw(|frame| view(app, frame))?;
         if event::poll(POLL)?
             // На Windows приходят и Release-события: берём только нажатия.
@@ -74,9 +107,10 @@ fn run_actions(
 }
 
 fn connect(terminal: &mut DefaultTerminal, app: &mut App, request: ConnectRequest) -> Result<()> {
-    ratatui::restore();
+    restore_terminal();
     let m = &request.meta;
     println!("shc → {} ({}@{}:{})", m.name, m.username, m.host, m.port);
+    println!("Ctrl+C — отменить подключение");
     #[cfg(windows)]
     let console_modes = console::Modes::save();
     let result = ssh::connect(&request.meta, request.secret.as_ref());
@@ -92,9 +126,12 @@ fn connect(terminal: &mut DefaultTerminal, app: &mut App, request: ConnectReques
 }
 
 fn hints(app: &App) -> &'static [(&'static str, &'static str)] {
+    if app.command.is_some() {
+        return &[("Enter", "выполнить"), ("Esc", "отмена")];
+    }
     match &app.screen {
         Screen::ProfileSelect(_) => &[
-            ("↑↓", "выбор"),
+            ("j/k", "выбор"),
             ("Enter", "открыть"),
             ("n", "новый профиль"),
             ("q", "выход"),
@@ -108,16 +145,26 @@ fn hints(app: &App) -> &'static [(&'static str, &'static str)] {
             ("Enter", "подключиться"),
             ("/", "поиск"),
             ("a", "добавить"),
-            ("e", "изменить"),
-            ("d", "удалить"),
+            ("i", "изменить"),
+            ("dd", "удалить"),
             ("L", "заблокировать"),
             ("q", "выход"),
         ],
-        Screen::ConnectionForm(_) => &[
+        Screen::ConnectionForm(s) if s.confirm_exit => {
+            &[("w", "сохранить"), ("q", "не сохранять"), ("Esc", "отмена")]
+        }
+        Screen::ConnectionForm(s) if s.mode == Mode::Insert => &[
             ("Tab", "поле"),
             ("←→", "тип входа"),
-            ("Enter", "сохранить"),
-            ("Esc", "отмена"),
+            ("Ctrl+S", "сохранить"),
+            ("Esc", "NORMAL"),
+        ],
+        Screen::ConnectionForm(_) => &[
+            ("j/k", "поле"),
+            ("h/l", "курсор, тип входа"),
+            ("i", "ввод"),
+            ("w", "сохранить"),
+            ("q/Esc", "выход"),
         ],
         Screen::ConfirmDelete(_) => &[("y", "удалить"), ("n", "отмена")],
     }
@@ -154,4 +201,12 @@ fn view(app: &App, frame: &mut Frame) {
     }
 
     widgets::status_bar::render(frame, footer, app.status.as_ref(), hints(app));
+
+    if let Some(command) = &app.command {
+        let line = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(footer)[0];
+        let [prompt, input] =
+            Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(line);
+        frame.render_widget(Paragraph::new(" :".yellow().bold()), prompt);
+        render_input(frame, input, command, true, false);
+    }
 }

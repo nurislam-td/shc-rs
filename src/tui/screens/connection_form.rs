@@ -1,23 +1,27 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use ratatui::{
     Frame,
-    crossterm::event::{KeyCode, KeyEvent},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::{Block, Clear, Paragraph},
 };
 use tui_input::Input;
 
 use super::{centered, feed};
 use crate::{
     model::{AuthKind, ConnectionMeta, ConnectionSecret},
+    ssh,
     tui::{
         app::Message,
+        vim::{self, Mode},
         widgets::password_input::{LABEL_WIDTH, render_field},
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthChoice {
     Password,
     KeyFile,
@@ -75,6 +79,13 @@ pub struct ConnectionFormState {
     pub tags: Input,
     pub notes: Input,
     pub focus: Field,
+    pub mode: Mode,
+    /// Первая клавиша незавершённой команды: `g`, `d`, `c`, `Z`.
+    pub pending: Option<char>,
+    /// Открыт вопрос «сохранить изменения?».
+    pub confirm_exit: bool,
+    /// Отпечаток полей при открытии формы. Хеш, а не копия, чтобы не держать пароль дважды.
+    initial: u64,
 }
 
 fn input(value: impl Into<String>) -> Input {
@@ -89,7 +100,7 @@ fn default_user() -> String {
 
 impl ConnectionFormState {
     pub fn new() -> Self {
-        Self {
+        let mut form = Self {
             id: None,
             name: Input::default(),
             host: Input::default(),
@@ -102,12 +113,19 @@ impl ConnectionFormState {
             tags: Input::default(),
             notes: Input::default(),
             focus: Field::Name,
-        }
+            mode: Mode::Insert,
+            pending: None,
+            confirm_exit: false,
+            initial: 0,
+        };
+        form.initial = form.fingerprint();
+        form
     }
 
     pub fn edit(id: String, meta: &ConnectionMeta, secret: Option<&ConnectionSecret>) -> Self {
         let mut form = Self::new();
         form.id = Some(id);
+        form.mode = Mode::Normal;
         form.name = input(meta.name.as_str());
         form.host = input(meta.host.as_str());
         form.port = input(meta.port.to_string());
@@ -130,7 +148,43 @@ impl ConnectionFormState {
                 form.passphrase = input(p.as_str());
             }
         }
+        form.clamp_cursor();
+        form.initial = form.fingerprint();
         form
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.auth.hash(&mut hasher);
+        for input in [
+            &self.name,
+            &self.host,
+            &self.port,
+            &self.user,
+            &self.password,
+            &self.key_path,
+            &self.passphrase,
+            &self.tags,
+            &self.notes,
+        ] {
+            input.value().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Закрывает форму, а при несохранённых изменениях сначала спрашивает.
+    pub fn request_exit(&mut self) -> Option<Message> {
+        if self.fingerprint() == self.initial {
+            return Some(Message::CancelForm);
+        }
+        self.confirm_exit = true;
+        None
+    }
+
+    /// Форма сохранена, но остаётся открытой: дальше она правит запись `id`.
+    pub fn mark_saved(&mut self, id: String) {
+        self.id = Some(id);
+        self.initial = self.fingerprint();
     }
 
     pub fn is_new(&self) -> bool {
@@ -180,12 +234,109 @@ impl ConnectionFormState {
         })
     }
 
+    fn clamp_cursor(&mut self) {
+        if let Some(input) = self.input_mut(self.focus) {
+            vim::clamp(input);
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Message> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            self.pending = None;
+            // В вопросе о выходе сохранение, как и `w`, закрывает форму.
+            return Some(if std::mem::take(&mut self.confirm_exit) {
+                Message::SubmitForm
+            } else {
+                Message::SaveForm
+            });
+        }
+        if self.confirm_exit {
+            return self.handle_confirm(key);
+        }
+        match self.mode {
+            Mode::Normal => {
+                self.clamp_cursor();
+                let msg = self.handle_normal(key);
+                if self.mode == Mode::Normal {
+                    self.clamp_cursor();
+                }
+                msg
+            }
+            Mode::Insert => self.handle_insert(key),
+        }
+    }
+
+    fn handle_confirm(&mut self, key: KeyEvent) -> Option<Message> {
+        let msg = match key.code {
+            KeyCode::Char('w' | 'W') | KeyCode::Enter => Some(Message::SubmitForm),
+            KeyCode::Char('q' | 'Q') => Some(Message::CancelForm),
+            KeyCode::Esc => None,
+            _ => return None,
+        };
+        // Если сохранить не удастся, форма останется открытой для исправления.
+        self.confirm_exit = false;
+        msg
+    }
+
+    fn handle_normal(&mut self, key: KeyEvent) -> Option<Message> {
+        let pending = self.pending.take();
+        let c = match key.code {
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => return None,
+            KeyCode::Char(c) => c,
+            KeyCode::Tab | KeyCode::Down => 'j',
+            KeyCode::BackTab | KeyCode::Up => 'k',
+            KeyCode::Left | KeyCode::Backspace => 'h',
+            KeyCode::Right => 'l',
+            KeyCode::Home => '0',
+            KeyCode::End => '$',
+            KeyCode::Delete => 'x',
+            KeyCode::Enter => return Some(Message::SubmitForm),
+            // Esc сначала сбрасывает незавершённую команду.
+            KeyCode::Esc if pending.is_none() => return self.request_exit(),
+            _ => return None,
+        };
+        match (pending, c) {
+            (Some('g'), 'g') => self.focus = Field::Name,
+            (Some('Z'), 'Z') => return Some(Message::SubmitForm),
+            (Some('Z'), 'Q') => return Some(Message::CancelForm),
+            (Some(op @ ('d' | 'c')), motion) => {
+                if let Some(input) = self.input_mut(self.focus)
+                    && vim::operate(input, op, motion)
+                    && op == 'c'
+                {
+                    self.mode = Mode::Insert;
+                }
+            }
+            (Some(_), _) => {}
+            (None, 'g' | 'Z' | 'd' | 'c') => self.pending = Some(c),
+            (None, 'j') => self.move_focus(true),
+            (None, 'k') => self.move_focus(false),
+            (None, 'G') => self.focus = Field::Notes,
+            (None, 'q') => return self.request_exit(),
+            (None, 'w') => return Some(Message::SaveForm),
+            (None, 'h') if self.focus == Field::Auth => self.auth = self.auth.cycle(false),
+            (None, 'l' | ' ') if self.focus == Field::Auth => self.auth = self.auth.cycle(true),
+            (None, _) => {
+                if let Some(input) = self.input_mut(self.focus) {
+                    self.mode = vim::normal(input, c);
+                }
+            }
+        }
+        None
+    }
+
+    fn handle_insert(&mut self, key: KeyEvent) -> Option<Message> {
         match key.code {
             KeyCode::Tab | KeyCode::Down => self.move_focus(true),
             KeyCode::BackTab | KeyCode::Up => self.move_focus(false),
             KeyCode::Enter => return Some(Message::SubmitForm),
-            KeyCode::Esc => return Some(Message::CancelForm),
+            KeyCode::Esc => {
+                self.mode = Mode::Normal;
+                // Как в vim, при выходе из INSERT курсор отступает на символ.
+                if let Some(input) = self.input_mut(self.focus) {
+                    vim::normal(input, 'h');
+                }
+            }
             KeyCode::Left | KeyCode::Char('h') if self.focus == Field::Auth => {
                 self.auth = self.auth.cycle(false);
             }
@@ -202,12 +353,15 @@ impl ConnectionFormState {
     }
 
     /// Проверяет поля и собирает мету и секрет. Секреты забираются из полей через
-    /// `mem::take` только при успешной проверке.
-    pub fn take(&mut self) -> Result<(ConnectionMeta, Option<ConnectionSecret>), &'static str> {
+    /// `mem::take` только при успешной проверке, а при `keep` копируются: форма остаётся открытой.
+    pub fn take(
+        &mut self,
+        keep: bool,
+    ) -> Result<(ConnectionMeta, Option<ConnectionSecret>), String> {
         let name = self.name.value().trim().to_owned();
         if name.is_empty() {
             self.focus = Field::Name;
-            return Err("введите имя подключения");
+            return Err("введите имя подключения".into());
         }
         let port_text = self.port.value().trim();
         let port = if port_text.is_empty() {
@@ -217,7 +371,7 @@ impl ConnectionFormState {
                 Ok(p) if p > 0 => p,
                 _ => {
                     self.focus = Field::Port;
-                    return Err("порт должен быть числом от 1 до 65535");
+                    return Err("порт должен быть числом от 1 до 65535".into());
                 }
             }
         };
@@ -227,7 +381,7 @@ impl ConnectionFormState {
                 let path = self.key_path.value().trim().to_owned();
                 if path.is_empty() {
                     self.focus = Field::KeyPath;
-                    return Err("укажите путь к ключу");
+                    return Err("укажите путь к ключу".into());
                 }
                 AuthKind::KeyFile { path }
             }
@@ -250,15 +404,24 @@ impl ConnectionFormState {
             notes: self.notes.value().trim().to_owned(),
         };
 
-        let non_empty = |s: String| (!s.is_empty()).then_some(s);
+        ssh::validate(&meta).map_err(|e| e.to_string())?;
+
+        let secret_value = |input: &mut Input| {
+            let value = if keep {
+                input.value().to_owned()
+            } else {
+                input.value_and_reset()
+            };
+            (!value.is_empty()).then_some(value)
+        };
         let secret = match self.auth {
             AuthChoice::Password => ConnectionSecret {
-                password: non_empty(self.password.value_and_reset()),
+                password: secret_value(&mut self.password),
                 key_passphrase: None,
             },
             AuthChoice::KeyFile => ConnectionSecret {
                 password: None,
-                key_passphrase: non_empty(self.passphrase.value_and_reset()),
+                key_passphrase: secret_value(&mut self.passphrase),
             },
             AuthChoice::Agent => ConnectionSecret::default(),
         };
@@ -276,13 +439,17 @@ impl ConnectionFormState {
         };
         let block = Block::bordered()
             .title(title.bold())
+            .title_bottom(match self.mode {
+                Mode::Normal => " NORMAL ".black().on_cyan().bold(),
+                Mode::Insert => " INSERT ".black().on_green().bold(),
+            })
             .border_style(Style::new().fg(Color::Cyan));
         let inner = block.inner(area).inner(Margin::new(1, 1));
         frame.render_widget(block, area);
 
         let rows = Layout::vertical(vec![Constraint::Length(1); fields.len()]).split(inner);
         for (field, row) in fields.iter().zip(rows.iter()) {
-            let focused = *field == self.focus;
+            let focused = *field == self.focus && !self.confirm_exit;
             let (label, input, masked) = match field {
                 Field::Name => ("Имя", &self.name, false),
                 Field::Host => ("Хост", &self.host, false),
@@ -300,6 +467,25 @@ impl ConnectionFormState {
             };
             render_field(frame, *row, label, input, focused, masked);
         }
+        if self.confirm_exit {
+            Self::render_confirm(frame, area);
+        }
+    }
+
+    fn render_confirm(frame: &mut Frame, area: Rect) {
+        let area = centered(area, 56, 5);
+        frame.render_widget(Clear, area);
+        let text = vec![
+            Line::from("Сохранить изменения?"),
+            Line::default(),
+            Line::from("w — сохранить   q — не сохранять   Esc — отмена".dark_gray()),
+        ];
+        let paragraph = Paragraph::new(text).centered().block(
+            Block::bordered()
+                .title(" Выход ".bold())
+                .border_style(Style::new().fg(Color::Yellow)),
+        );
+        frame.render_widget(paragraph, area);
     }
 
     fn render_auth(&self, frame: &mut Frame, area: Rect, focused: bool) {

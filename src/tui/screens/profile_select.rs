@@ -14,6 +14,8 @@ use crate::tui::app::Message;
 pub struct ProfileSelectState {
     pub profiles: Vec<String>,
     pub selected: usize,
+    /// Нажата первая `g` из `gg`.
+    pub pending_g: bool,
 }
 
 impl ProfileSelectState {
@@ -21,12 +23,26 @@ impl ProfileSelectState {
         Self {
             profiles,
             selected: 0,
+            pending_g: false,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Message> {
         let len = self.profiles.len();
+        let pending_g = std::mem::take(&mut self.pending_g);
         match key.code {
+            KeyCode::Char('g') if !pending_g => {
+                self.pending_g = true;
+                None
+            }
+            KeyCode::Char('g') | KeyCode::Home => {
+                self.selected = 0;
+                None
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.selected = len.saturating_sub(1);
+                None
+            }
             KeyCode::Char('j') | KeyCode::Down if len > 0 => {
                 self.selected = (self.selected + 1).min(len - 1);
                 None
