@@ -714,6 +714,65 @@ mod tests {
     }
 
     #[test]
+    fn form_text_objects_and_visual() {
+        fn name(app: &App) -> &str {
+            match &app.screen {
+                Screen::ConnectionForm(s) => s.name.value(),
+                _ => panic!("форма закрыта"),
+            }
+        }
+        fn mode(app: &App) -> Mode {
+            match &app.screen {
+                Screen::ConnectionForm(s) => s.mode,
+                _ => panic!("форма закрыта"),
+            }
+        }
+        let mut app = unlocked();
+        add_connection(&mut app, "foo barBaz", "h.example.com", "x");
+        type_str(&mut app, "i0");
+
+        // `ciw` меняет слово и не сохраняет форму.
+        type_str(&mut app, "ciwnew");
+        assert_eq!(name(&app), "new barBaz");
+        assert_eq!(app.connections[0].meta.name, "foo barBaz");
+        press(&mut app, KeyCode::Esc);
+
+        // `ci<Space>w` меняет только часть camelCase.
+        type_str(&mut app, "$ci wQux");
+        assert_eq!(name(&app), "new barQux");
+        press(&mut app, KeyCode::Esc);
+
+        // Неизвестный объект и Esc сбрасывают команду целиком.
+        type_str(&mut app, "ciz");
+        type_str(&mut app, "di ");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(name(&app), "new barQux");
+        assert_eq!(mode(&app), Mode::Normal);
+
+        // В VISUAL `w` — движение, а не сохранение.
+        type_str(&mut app, "0vwhc");
+        assert_eq!(mode(&app), Mode::Insert);
+        assert_eq!(name(&app), "barQux");
+        assert_eq!(app.connections[0].meta.name, "foo barBaz");
+        press(&mut app, KeyCode::Esc);
+
+        type_str(&mut app, "vi wd");
+        assert_eq!(name(&app), "Qux");
+        type_str(&mut app, "0lvlohd");
+        assert_eq!(name(&app), "");
+        type_str(&mut app, "viwd");
+        assert_eq!(name(&app), "");
+
+        // Esc выходит из VISUAL, форма остаётся открытой.
+        type_str(&mut app, "v");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(mode(&app), Mode::Normal);
+        // Переход на другое поле тоже снимает выделение.
+        type_str(&mut app, "vj");
+        assert_eq!(mode(&app), Mode::Normal);
+    }
+
+    #[test]
     fn list_vim_motions() {
         let mut app = unlocked();
         for name in ["a", "b", "c"] {

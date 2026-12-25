@@ -1,4 +1,6 @@
-//! Vim-операции над однострочным полем ввода в режиме NORMAL.
+//! Vim-операции над однострочным полем ввода в режимах NORMAL и VISUAL.
+
+use std::ops::Range;
 
 use tui_input::{Input, InputRequest};
 
@@ -6,6 +8,19 @@ use tui_input::{Input, InputRequest};
 pub enum Mode {
     Normal,
     Insert,
+    /// Выделение от `anchor` до курсора включительно.
+    Visual {
+        anchor: usize,
+    },
+}
+
+/// Текстовый объект: `iw`, `iW` или подслово `i<Space>w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    Word,
+    BigWord,
+    /// Часть `camelCase` или `snake_case`.
+    Subword,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,9 +100,85 @@ fn target(input: &Input, motion: char) -> Option<usize> {
     })
 }
 
-fn delete(input: &mut Input, from: usize, to: usize) {
-    set_cursor(input, from);
-    for _ in from..to {
+/// Есть ли граница объекта между соседними символами `s[i - 1]` и `s[i]`.
+fn is_boundary(s: &[char], cls: &[Class], i: usize, object: Object) -> bool {
+    match object {
+        Object::Word => cls[i - 1] != cls[i],
+        Object::BigWord => (cls[i - 1] == Class::Space) != (cls[i] == Class::Space),
+        Object::Subword => {
+            let (prev, cur) = (s[i - 1], s[i]);
+            cls[i - 1] != cls[i]
+                || (prev == '_') != (cur == '_')
+                || (!prev.is_uppercase() && cur.is_uppercase())
+                // `HTTPServer` делится на `HTTP` и `Server`.
+                || (prev.is_uppercase()
+                    && cur.is_uppercase()
+                    && s.get(i + 1).is_some_and(|c| c.is_lowercase()))
+        }
+    }
+}
+
+/// Диапазон объекта под курсором. `around` захватывает и разделитель: пробелы, а для подслова `_`.
+pub fn object_range(input: &Input, object: Object, around: bool) -> Range<usize> {
+    let s: Vec<char> = input.value().chars().collect();
+    let cls = classes(input);
+    let n = s.len();
+    if n == 0 {
+        return 0..0;
+    }
+    let start = |mut i: usize| {
+        while i > 0 && !is_boundary(&s, &cls, i, object) {
+            i -= 1;
+        }
+        i
+    };
+    let end = |i: usize| {
+        (i + 1..n)
+            .find(|&j| is_boundary(&s, &cls, j, object))
+            .unwrap_or(n)
+    };
+    let is_sep = |i: usize| match object {
+        Object::Subword => s[i] == '_',
+        _ => cls[i] == Class::Space,
+    };
+
+    let cur = input.cursor().min(n - 1);
+    let (from, to) = (start(cur), end(cur));
+    if !around {
+        from..to
+    } else if to < n && is_sep(cur) != is_sep(to) {
+        from..end(to)
+    } else if from > 0 && !is_sep(cur) && is_sep(from - 1) {
+        start(from - 1)..to
+    } else {
+        from..to
+    }
+}
+
+/// Выделенные символы: в VISUAL символ под курсором входит в выделение.
+pub fn selection(input: &Input, anchor: usize) -> Range<usize> {
+    let cur = input.cursor();
+    anchor.min(cur)..(anchor.max(cur) + 1).min(len(input))
+}
+
+/// Ставит курсор на последний символ диапазона и возвращает VISUAL с якорем в начале.
+pub fn select(input: &mut Input, range: Range<usize>) -> Mode {
+    set_cursor(input, range.end.saturating_sub(1));
+    Mode::Visual {
+        anchor: range.start,
+    }
+}
+
+/// Только движение, без правки; неизвестная клавиша игнорируется.
+pub fn move_cursor(input: &mut Input, motion: char) {
+    if let Some(pos) = target(input, motion) {
+        set_cursor(input, pos);
+    }
+}
+
+pub fn delete(input: &mut Input, range: Range<usize>) {
+    set_cursor(input, range.start);
+    for _ in range {
         input.handle(InputRequest::DeleteNextChar);
     }
 }
@@ -108,7 +199,7 @@ pub fn operate(input: &mut Input, op: char, motion: char) -> bool {
         let t = if motion == 'e' { (t + 1).min(n) } else { t };
         (cur.min(t), cur.max(t))
     };
-    delete(input, from, to);
+    delete(input, from..to);
     true
 }
 
@@ -151,11 +242,7 @@ pub fn normal(input: &mut Input, c: char) -> Mode {
         'X' => {
             operate(input, 'd', 'h');
         }
-        _ => {
-            if let Some(pos) = target(input, c) {
-                set_cursor(input, pos);
-            }
-        }
+        _ => move_cursor(input, c),
     }
     clamp(input);
     Mode::Normal
@@ -211,5 +298,42 @@ mod tests {
         assert_eq!(edited("foo bar", 4, 'd', 'd'), "");
         assert_eq!(edited("", 0, 'c', 'w'), "");
         assert!(!operate(&mut at("foo", 0), 'd', 'z'));
+    }
+
+    #[test]
+    fn text_objects() {
+        fn picked(value: &str, cursor: usize, object: Object, around: bool) -> String {
+            let range = object_range(&at(value, cursor), object, around);
+            value.chars().skip(range.start).take(range.len()).collect()
+        }
+        use Object::{BigWord, Subword, Word};
+
+        assert_eq!(picked("foo bar", 1, Word, false), "foo");
+        assert_eq!(picked("foo bar", 1, Word, true), "foo ");
+        assert_eq!(picked("foo bar", 5, Word, true), " bar");
+        assert_eq!(picked("foo  bar", 3, Word, false), "  ");
+        assert_eq!(picked("foo  bar x", 3, Word, true), "  bar");
+        assert_eq!(picked("a.b хост.имя", 6, Word, false), "хост");
+        assert_eq!(picked("a.b хост.имя", 6, BigWord, false), "хост.имя");
+
+        assert_eq!(picked("fooBarBaz", 4, Subword, false), "Bar");
+        assert_eq!(picked("fooBarBaz", 1, Subword, false), "foo");
+        assert_eq!(picked("HTTPServer", 2, Subword, false), "HTTP");
+        assert_eq!(picked("HTTPServer", 5, Subword, false), "Server");
+        assert_eq!(picked("foo_bar.baz", 5, Subword, false), "bar");
+        assert_eq!(picked("foo_bar", 0, Subword, true), "foo_");
+        assert_eq!(picked("foo_bar", 5, Subword, true), "_bar");
+        assert_eq!(picked("fooBar", 0, Subword, true), "foo");
+
+        for object in [Word, BigWord, Subword] {
+            assert_eq!(picked("", 0, object, true), "");
+        }
+    }
+
+    #[test]
+    fn visual_selection() {
+        assert_eq!(selection(&at("foobar", 4), 1), 1..5);
+        assert_eq!(selection(&at("foobar", 1), 4), 1..5);
+        assert_eq!(selection(&at("", 0), 0), 0..0);
     }
 }

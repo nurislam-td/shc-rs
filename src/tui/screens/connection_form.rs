@@ -16,8 +16,8 @@ use crate::{
     ssh,
     tui::{
         app::Message,
-        vim::{self, Mode},
-        widgets::password_input::{LABEL_WIDTH, render_field},
+        vim::{self, Mode, Object},
+        widgets::password_input::{LABEL_WIDTH, render_field_selected},
     },
 };
 
@@ -64,6 +64,19 @@ pub enum Field {
     Notes,
 }
 
+/// Незавершённая команда NORMAL или VISUAL.
+#[derive(Debug, Clone, Copy)]
+pub enum Pending {
+    /// Первая клавиша: `g`, `d`, `c`, `Z`.
+    Key(char),
+    /// `i` или `a` ждёт объект; `sub` — уже нажат пробел. В VISUAL `op` нет.
+    Object {
+        op: Option<char>,
+        around: bool,
+        sub: bool,
+    },
+}
+
 #[derive(Debug)]
 pub struct ConnectionFormState {
     /// `None` — новое подключение.
@@ -80,8 +93,7 @@ pub struct ConnectionFormState {
     pub notes: Input,
     pub focus: Field,
     pub mode: Mode,
-    /// Первая клавиша незавершённой команды: `g`, `d`, `c`, `Z`.
-    pub pending: Option<char>,
+    pub pending: Option<Pending>,
     /// Открыт вопрос «сохранить изменения?».
     pub confirm_exit: bool,
     /// Отпечаток полей при открытии формы. Хеш, а не копия, чтобы не держать пароль дважды.
@@ -243,6 +255,10 @@ impl ConnectionFormState {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Message> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             self.pending = None;
+            // Ошибка проверки может перевести фокус на другое поле, где выделение не имеет смысла.
+            if let Mode::Visual { .. } = self.mode {
+                self.mode = Mode::Normal;
+            }
             // В вопросе о выходе сохранение, как и `w`, закрывает форму.
             return Some(if std::mem::take(&mut self.confirm_exit) {
                 Message::SubmitForm
@@ -254,10 +270,15 @@ impl ConnectionFormState {
             return self.handle_confirm(key);
         }
         match self.mode {
-            Mode::Normal => {
+            Mode::Normal | Mode::Visual { .. } => {
                 self.clamp_cursor();
-                let msg = self.handle_normal(key);
-                if self.mode == Mode::Normal {
+                let msg = if let Mode::Visual { anchor } = self.mode {
+                    self.handle_visual(key, anchor);
+                    None
+                } else {
+                    self.handle_normal(key)
+                };
+                if self.mode != Mode::Insert {
                     self.clamp_cursor();
                 }
                 msg
@@ -296,10 +317,17 @@ impl ConnectionFormState {
             _ => return None,
         };
         match (pending, c) {
-            (Some('g'), 'g') => self.focus = Field::Name,
-            (Some('Z'), 'Z') => return Some(Message::SubmitForm),
-            (Some('Z'), 'Q') => return Some(Message::CancelForm),
-            (Some(op @ ('d' | 'c')), motion) => {
+            (Some(Pending::Key('g')), 'g') => self.focus = Field::Name,
+            (Some(Pending::Key('Z')), 'Z') => return Some(Message::SubmitForm),
+            (Some(Pending::Key('Z')), 'Q') => return Some(Message::CancelForm),
+            (Some(Pending::Key(op @ ('d' | 'c'))), 'i' | 'a') => {
+                self.pending = Some(Pending::Object {
+                    op: Some(op),
+                    around: c == 'a',
+                    sub: false,
+                });
+            }
+            (Some(Pending::Key(op @ ('d' | 'c'))), motion) => {
                 if let Some(input) = self.input_mut(self.focus)
                     && vim::operate(input, op, motion)
                     && op == 'c'
@@ -307,8 +335,11 @@ impl ConnectionFormState {
                     self.mode = Mode::Insert;
                 }
             }
+            (Some(Pending::Object { op, around, sub }), _) => {
+                self.handle_object(op, around, sub, c);
+            }
             (Some(_), _) => {}
-            (None, 'g' | 'Z' | 'd' | 'c') => self.pending = Some(c),
+            (None, 'g' | 'Z' | 'd' | 'c') => self.pending = Some(Pending::Key(c)),
             (None, 'j') => self.move_focus(true),
             (None, 'k') => self.move_focus(false),
             (None, 'G') => self.focus = Field::Notes,
@@ -316,6 +347,12 @@ impl ConnectionFormState {
             (None, 'w') => return Some(Message::SaveForm),
             (None, 'h') if self.focus == Field::Auth => self.auth = self.auth.cycle(false),
             (None, 'l' | ' ') if self.focus == Field::Auth => self.auth = self.auth.cycle(true),
+            (None, 'v') => {
+                if let Some(input) = self.input_mut(self.focus) {
+                    let anchor = input.cursor();
+                    self.mode = Mode::Visual { anchor };
+                }
+            }
             (None, _) => {
                 if let Some(input) = self.input_mut(self.focus) {
                     self.mode = vim::normal(input, c);
@@ -323,6 +360,100 @@ impl ConnectionFormState {
             }
         }
         None
+    }
+
+    /// Последние клавиши объекта: `w`, `W` или `<Space>w`. Без `op` объект выделяется.
+    fn handle_object(&mut self, op: Option<char>, around: bool, sub: bool, c: char) {
+        let object = match (sub, c) {
+            (false, ' ') => {
+                self.pending = Some(Pending::Object {
+                    op,
+                    around,
+                    sub: true,
+                });
+                return;
+            }
+            (false, 'w') => Object::Word,
+            (false, 'W') => Object::BigWord,
+            (true, 'w') => Object::Subword,
+            _ => return,
+        };
+        let Some(input) = self.input_mut(self.focus) else {
+            return;
+        };
+        let range = vim::object_range(input, object, around);
+        self.mode = match op {
+            None => vim::select(input, range),
+            Some(op) => {
+                vim::delete(input, range);
+                if op == 'c' {
+                    Mode::Insert
+                } else {
+                    Mode::Normal
+                }
+            }
+        };
+    }
+
+    fn handle_visual(&mut self, key: KeyEvent, anchor: usize) {
+        let pending = self.pending.take();
+        let c = match key.code {
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => return,
+            KeyCode::Char(c) => c,
+            KeyCode::Tab | KeyCode::Down => 'j',
+            KeyCode::BackTab | KeyCode::Up => 'k',
+            KeyCode::Left | KeyCode::Backspace => 'h',
+            KeyCode::Right => 'l',
+            KeyCode::Home => '0',
+            KeyCode::End => '$',
+            KeyCode::Delete => 'x',
+            KeyCode::Esc => {
+                if pending.is_none() {
+                    self.mode = Mode::Normal;
+                }
+                return;
+            }
+            _ => return,
+        };
+        if let Some(Pending::Object { op, around, sub }) = pending {
+            self.handle_object(op, around, sub, c);
+            return;
+        }
+        // Выделение живёт в пределах одного поля.
+        if let 'j' | 'k' = c {
+            self.mode = Mode::Normal;
+            self.move_focus(c == 'j');
+            return;
+        }
+        let Some(input) = self.input_mut(self.focus) else {
+            return;
+        };
+        match c {
+            'v' => self.mode = Mode::Normal,
+            'i' | 'a' => {
+                self.pending = Some(Pending::Object {
+                    op: None,
+                    around: c == 'a',
+                    sub: false,
+                });
+            }
+            'o' => {
+                let range = anchor..anchor + 1;
+                let anchor = input.cursor();
+                vim::select(input, range);
+                self.mode = Mode::Visual { anchor };
+            }
+            'c' | 's' | 'd' | 'x' => {
+                let range = vim::selection(input, anchor);
+                vim::delete(input, range);
+                self.mode = if matches!(c, 'c' | 's') {
+                    Mode::Insert
+                } else {
+                    Mode::Normal
+                };
+            }
+            _ => vim::move_cursor(input, c),
+        }
     }
 
     fn handle_insert(&mut self, key: KeyEvent) -> Option<Message> {
@@ -442,6 +573,7 @@ impl ConnectionFormState {
             .title_bottom(match self.mode {
                 Mode::Normal => " NORMAL ".black().on_cyan().bold(),
                 Mode::Insert => " INSERT ".black().on_green().bold(),
+                Mode::Visual { .. } => " VISUAL ".black().on_magenta().bold(),
             })
             .border_style(Style::new().fg(Color::Cyan));
         let inner = block.inner(area).inner(Margin::new(1, 1));
@@ -465,7 +597,11 @@ impl ConnectionFormState {
                 Field::Tags => ("Теги", &self.tags, false),
                 Field::Notes => ("Заметки", &self.notes, false),
             };
-            render_field(frame, *row, label, input, focused, masked);
+            let selection = match self.mode {
+                Mode::Visual { anchor } if focused => vim::selection(input, anchor),
+                _ => 0..0,
+            };
+            render_field_selected(frame, *row, label, input, focused, masked, selection);
         }
         if self.confirm_exit {
             Self::render_confirm(frame, area);

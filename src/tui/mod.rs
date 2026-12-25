@@ -59,7 +59,7 @@ fn restore_terminal() {
 /// Тонкая каретка при вводе текста, блок в режиме NORMAL.
 fn cursor_style(app: &App) -> SetCursorStyle {
     match &app.screen {
-        Screen::ConnectionForm(s) if s.mode == Mode::Normal && app.command.is_none() => {
+        Screen::ConnectionForm(s) if s.mode != Mode::Insert && app.command.is_none() => {
             SetCursorStyle::SteadyBlock
         }
         _ => SetCursorStyle::SteadyBar,
@@ -157,6 +157,13 @@ fn hints(app: &App) -> &'static [(&'static str, &'static str)] {
             ("Tab", "поле"),
             ("←→", "тип входа"),
             ("Ctrl+S", "сохранить"),
+            ("Esc", "NORMAL"),
+        ],
+        Screen::ConnectionForm(s) if matches!(s.mode, Mode::Visual { .. }) => &[
+            ("h/l/w/b/e", "выделение"),
+            ("iw", "слово"),
+            ("c", "заменить"),
+            ("d", "удалить"),
             ("Esc", "NORMAL"),
         ],
         Screen::ConnectionForm(_) => &[
