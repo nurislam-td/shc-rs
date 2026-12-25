@@ -22,3 +22,10 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 crossterm_winapi = "0.9.1"
+
+# Без оптимизаций Argon2 считается секунды вместо ~0.1 с, и профиль долго открывается.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
