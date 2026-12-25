@@ -102,6 +102,9 @@ pub fn build_command(meta: &ConnectionMeta, secret: Option<&str>, askpass_exe: &
         cmd.arg("-i").arg(path);
     }
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+    // При обрыве связи ssh завершится сам примерно через 45 секунд, а не зависнет.
+    cmd.arg("-o").arg("ServerAliveInterval=15");
+    cmd.arg("-o").arg("ServerAliveCountMax=3");
     if let Some(secret) = secret {
         cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
         cmd.env("SSH_ASKPASS", askpass_exe)
@@ -122,6 +125,22 @@ pub fn connect(
     let exe = std::env::current_exe()?;
     let mut cmd = build_command(meta, askpass_secret(meta, secret), &exe);
     Ok(cmd.status()?)
+}
+
+/// `ssh` завершён через Ctrl+C. После входа Ctrl+C уходит на сервер, поэтому это
+/// отмена ещё не установленного подключения.
+pub fn is_interrupted(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGINT: i32 = 2;
+        status.signal() == Some(SIGINT)
+    }
+    #[cfg(windows)]
+    {
+        const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+        status.code() == Some(STATUS_CONTROL_C_EXIT as i32)
+    }
 }
 
 /// Разбирает вывод `ssh -V`, например `OpenSSH_9.6p1, OpenSSL 3.0` или
@@ -195,6 +214,10 @@ mod tests {
                 "alice",
                 "-o",
                 "StrictHostKeyChecking=accept-new",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
                 "--",
                 "example.com"
             ]
@@ -267,6 +290,16 @@ mod tests {
         assert!(!is_secret_prompt(
             "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_interrupt() {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(is_interrupted(ExitStatus::from_raw(2)));
+        assert!(!is_interrupted(ExitStatus::from_raw(15)));
+        // Обычный выход с кодом 2.
+        assert!(!is_interrupted(ExitStatus::from_raw(2 << 8)));
     }
 
     #[test]

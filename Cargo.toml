@@ -7,6 +7,7 @@ edition = "2024"
 argon2 = "0.5.3"
 chacha20poly1305 = "0.11.0"
 color-eyre = "0.6.5"
+ctrlc = "3.5.4"
 directories = "6.0.0"
 getrandom = "0.4.4"
 ratatui = "0.30.0"
@@ -19,3 +20,13 @@ thiserror = "2.0.18"
 tui-input = "0.15.6"
 uuid = { version = "1.29.3", features = ["v4"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9.1"
+
+# Без оптимизаций Argon2 считается секунды вместо ~0.1 с, и профиль долго открывается.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

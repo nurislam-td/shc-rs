@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    crossterm::event::{KeyCode, KeyEvent},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
@@ -14,12 +14,17 @@ use crate::{
     vault::ConnectionEntry,
 };
 
+/// Шаг Ctrl-d / Ctrl-u.
+const HALF_PAGE: isize = 10;
+
 #[derive(Debug, Default)]
 pub struct ConnectionListState {
     /// Индекс в отфильтрованном списке.
     pub selected: usize,
     pub filter: Input,
     pub searching: bool,
+    /// Первая клавиша `gg` или `dd`.
+    pub pending: Option<char>,
 }
 
 fn matches(entry: &ConnectionEntry, query: &str) -> bool {
@@ -69,11 +74,27 @@ impl ConnectionListState {
             return None;
         }
 
+        let pending = self.pending.take();
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('d') => self.move_by(HALF_PAGE, all),
+                KeyCode::Char('u') => self.move_by(-HALF_PAGE, all),
+                _ => {}
+            }
+            return None;
+        }
+
         let selected = || self.selected_id(all);
         match key.code {
+            KeyCode::Char('g') if pending == Some('g') => self.selected = 0,
+            KeyCode::Char('d') if pending == Some('d') => {
+                return selected().map(Message::AskDelete);
+            }
+            KeyCode::Char(c @ ('g' | 'd')) => self.pending = Some(c),
+            _ if pending.is_some() => {}
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1, all),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1, all),
-            KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
+            KeyCode::Home => self.selected = 0,
             KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.visible(all).len().saturating_sub(1);
             }
@@ -83,9 +104,9 @@ impl ConnectionListState {
                 self.clamp(all);
             }
             KeyCode::Enter => return selected().map(Message::Connect),
-            KeyCode::Char('a') => return Some(Message::AddConnection),
-            KeyCode::Char('e') => return selected().map(Message::EditConnection),
-            KeyCode::Char('d') | KeyCode::Delete => return selected().map(Message::AskDelete),
+            KeyCode::Char('a' | 'o') => return Some(Message::AddConnection),
+            KeyCode::Char('i') => return selected().map(Message::EditConnection),
+            KeyCode::Delete => return selected().map(Message::AskDelete),
             KeyCode::Char('L') => return Some(Message::Lock),
             KeyCode::Char('q') => return Some(Message::Quit),
             _ => {}
