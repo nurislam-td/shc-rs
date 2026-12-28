@@ -3,6 +3,7 @@
 mod app;
 #[cfg(windows)]
 mod console;
+mod layout;
 mod screens;
 mod vim;
 mod widgets;
@@ -142,7 +143,7 @@ fn hints(app: &App) -> &'static [(&'static str, &'static str)] {
             &[("Enter", "применить"), ("Esc", "сбросить"), ("↑↓", "выбор")]
         }
         Screen::ConnectionList => &[
-            ("Enter", "подключиться"),
+            ("Enter/c", "подключиться"),
             ("/", "поиск"),
             ("a", "добавить"),
             ("i", "изменить"),

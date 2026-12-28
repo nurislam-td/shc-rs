@@ -11,6 +11,7 @@ use secrecy::SecretString;
 use tui_input::Input;
 
 use super::{
+    layout,
     screens::{
         confirm_delete::ConfirmDeleteState, connection_form::ConnectionFormState,
         connection_list::ConnectionListState, create_profile::CreateProfileState, feed,
@@ -151,7 +152,13 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<Message> {
+    pub fn handle_key(&mut self, mut key: KeyEvent) -> Option<Message> {
+        // Ctrl+Alt — это AltGr, им набирают символы.
+        let shortcut = key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        if shortcut || !self.is_typing() {
+            key = layout::to_latin(key);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Message::Quit);
         }
@@ -173,6 +180,20 @@ impl App {
             Screen::ConnectionList => self.list.handle_key(key, &self.connections),
             Screen::ConnectionForm(s) => s.handle_key(key),
             Screen::ConfirmDelete(s) => s.handle_key(key),
+        }
+    }
+
+    /// Клавиши идут в поле ввода, и русские буквы нужно оставить как есть.
+    /// Командная строка сюда не входит: все команды латинские.
+    fn is_typing(&self) -> bool {
+        if self.command.is_some() {
+            return false;
+        }
+        match &self.screen {
+            Screen::CreateProfile(_) | Screen::Unlock(_) => true,
+            Screen::ConnectionList => self.list.searching,
+            Screen::ConnectionForm(s) => s.mode == Mode::Insert && !s.confirm_exit,
+            Screen::ProfileSelect(_) | Screen::ConfirmDelete(_) => false,
         }
     }
 
@@ -803,6 +824,65 @@ mod tests {
             req.secret.as_ref().and_then(|s| s.password.as_deref()),
             Some("s3cr3t")
         );
+    }
+
+    #[test]
+    fn c_connects_in_both_layouts() {
+        let mut app = unlocked();
+        assert!(press(&mut app, KeyCode::Char('c')).is_none());
+        add_connection(&mut app, "db", "db.example.com", "x");
+        for c in ['c', 'с'] {
+            let req = press(&mut app, KeyCode::Char(c)).unwrap();
+            assert_eq!(req.meta.host, "db.example.com");
+        }
+        // В поиске это обычные буквы.
+        press(&mut app, KeyCode::Char('/'));
+        type_str(&mut app, "cс.");
+        assert_eq!(app.list.filter.value(), "cс.");
+    }
+
+    #[test]
+    fn commands_work_in_russian_layout() {
+        let mut app = unlocked();
+        type_str(&mut app, "ф"); // a: новое подключение
+        type_str(&mut app, "Сервер");
+        press(&mut app, KeyCode::Tab);
+        type_str(&mut app, "db.example.com");
+        app.handle_key(KeyEvent::new(KeyCode::Char('ы'), KeyModifiers::CONTROL))
+            .map(|msg| app.update(msg))
+            .unwrap();
+        assert_eq!(app.connections.len(), 1);
+        assert_eq!(app.connections[0].meta.name, "Сервер");
+
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "ппвв"); // gg, dd: очистить имя
+        type_str(&mut app, "шБаза"); // i и текст
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "Жцй"); // :wq
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.screen, Screen::ConnectionList));
+        assert_eq!(app.connections[0].meta.name, "База");
+
+        press(&mut app, KeyCode::Char('.')); // поиск
+        type_str(&mut app, "баз");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.list.visible(&app.connections).len(), 1);
+
+        type_str(&mut app, "вв"); // dd
+        assert!(matches!(app.screen, Screen::ConfirmDelete(_)));
+        type_str(&mut app, "й"); // q
+        assert!(matches!(app.screen, Screen::ConnectionList));
+
+        type_str(&mut app, "Д"); // L
+        assert!(matches!(app.screen, Screen::Unlock(_)));
+        type_str(&mut app, "пароль");
+        let Screen::Unlock(state) = &app.screen else {
+            unreachable!()
+        };
+        assert_eq!(state.password.value(), "пароль");
+        press(&mut app, KeyCode::Esc);
+        type_str(&mut app, "й"); // q
+        assert!(app.should_quit);
     }
 
     #[test]

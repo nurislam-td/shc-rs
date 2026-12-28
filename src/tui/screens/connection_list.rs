@@ -98,12 +98,13 @@ impl ConnectionListState {
             KeyCode::Char('G') | KeyCode::End => {
                 self.selected = self.visible(all).len().saturating_sub(1);
             }
-            KeyCode::Char('/') => self.searching = true,
+            // «.» — та же клавиша, что и `/`, в русской раскладке.
+            KeyCode::Char('/' | '.') => self.searching = true,
             KeyCode::Esc if !self.filter.value().is_empty() => {
                 self.filter.reset();
                 self.clamp(all);
             }
-            KeyCode::Enter => return selected().map(Message::Connect),
+            KeyCode::Enter | KeyCode::Char('c') => return selected().map(Message::Connect),
             KeyCode::Char('a' | 'o') => return Some(Message::AddConnection),
             KeyCode::Char('i') => return selected().map(Message::EditConnection),
             KeyCode::Delete => return selected().map(Message::AskDelete),
