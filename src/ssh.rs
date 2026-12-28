@@ -3,7 +3,7 @@
 use std::{
     io::Write,
     path::Path,
-    process::{Command, ExitCode, ExitStatus},
+    process::{Child, Command, ExitCode, ExitStatus},
 };
 
 use crate::model::{AuthKind, ConnectionMeta, ConnectionSecret};
@@ -124,7 +124,45 @@ pub fn connect(
     validate(meta)?;
     let exe = std::env::current_exe()?;
     let mut cmd = build_command(meta, askpass_secret(meta, secret), &exe);
-    Ok(cmd.status()?)
+    Ok(spawn(&mut cmd)?.wait()?)
+}
+
+#[cfg(not(windows))]
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.spawn()
+}
+
+/// Запускает процесс, для которого Windows не создаёт отчёт о падении.
+///
+/// `ssh.exe` часто падает уже после закрытия соединения
+/// (<https://github.com/PowerShell/Win32-OpenSSH/issues/1899>). Пока `WerFault.exe` снимает
+/// дамп, процесс не завершается, и shc десятки секунд не может вернуться к списку.
+#[cfg(windows)]
+fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    };
+    // SAFETY: функции только читают и меняют флаги текущего процесса.
+    let previous = unsafe { SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX) };
+    // Режим наследуется при создании процесса, поэтому после запуска его можно вернуть.
+    let child = cmd.spawn();
+    // SAFETY: см. выше.
+    unsafe { SetErrorMode(previous) };
+    child
+}
+
+/// `ssh.exe` упал с ошибкой доступа к памяти, см. `spawn`.
+pub fn is_crashed(status: ExitStatus) -> bool {
+    #[cfg(windows)]
+    {
+        const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+        status.code() == Some(STATUS_ACCESS_VIOLATION as i32)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = status;
+        false
+    }
 }
 
 /// `ssh` завершён через Ctrl+C. После входа Ctrl+C уходит на сервер, поэтому это
@@ -300,6 +338,34 @@ mod tests {
         assert!(!is_interrupted(ExitStatus::from_raw(15)));
         // Обычный выход с кодом 2.
         assert!(!is_interrupted(ExitStatus::from_raw(2 << 8)));
+    }
+
+    /// Не тест: падающий процесс для `crash_does_not_wait_for_report`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "намеренно падает"]
+    fn crash_helper() {
+        if std::env::var_os("SHC_TEST_CRASH").is_some() {
+            // SAFETY: намеренное чтение по недоступному адресу.
+            unsafe { std::ptr::without_provenance::<u8>(16).read_volatile() };
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn crash_does_not_wait_for_report() {
+        use windows_sys::Win32::System::Diagnostics::Debug::GetErrorMode;
+        // SAFETY: функция только читает флаги процесса.
+        let mode = || unsafe { GetErrorMode() };
+        let before = mode();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", "ssh::tests::crash_helper"])
+            .env("SHC_TEST_CRASH", "1");
+        let start = std::time::Instant::now();
+        let status = spawn(&mut cmd).unwrap().wait().unwrap();
+        println!("завершился за {:?}", start.elapsed());
+        assert!(is_crashed(status), "{status}");
+        assert_eq!(mode(), before);
     }
 
     #[test]

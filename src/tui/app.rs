@@ -317,6 +317,10 @@ impl App {
         self.touch(now);
         match result {
             Ok(status) if status.success() => self.info("сеанс ssh завершён"),
+            // Соединение к этому моменту обычно уже закрыто, но код выхода ssh потерян.
+            Ok(status) if ssh::is_crashed(status) => {
+                self.info("сеанс ssh завершён (ssh.exe упал при выходе)");
+            }
             Ok(status) if ssh::is_interrupted(status) => self.info("подключение отменено"),
             Ok(status) => match status.code() {
                 Some(code) => self.warn(format!("ssh завершился с кодом {code}")),
